@@ -25,7 +25,8 @@ from .calls import EXT_RE, _agent, _status, coverage_info, coverage_warning, hms
 from .errors import EmptyUploadError, InvalidFileError, MissingColumnsError, ReportError
 from .ext_stats import NON_EXTENSION_WORDS, ExtAudit, _ext_sort_key
 from .loader import parse_times
-from .mapping import department_at, department_extensions, moves_notice, normalise_extension
+from .mapping import department_at, department_extensions, moves_notice, normalise_extension, overflow_rules
+from .overflow import apply_overflow, merge_flagged, overflow_call_ids
 from .overlap import file_label, find_overlaps, latest_first, overlap_warning
 
 ProgressFn = Callable[[float, str], None]
@@ -142,6 +143,8 @@ def process_ext_performance(
     dept_exts = set(extensions)
     report = progress or (lambda *_: None)
 
+    rules = overflow_rules(mapping)
+    flagged: dict = {}
     audit = ExtAudit()
     frames, firsts, ids = [], [], []
     left_out = 0
@@ -150,6 +153,7 @@ def process_ext_performance(
         report(0.05 + 0.70 * i / n, f"Reading {name} ({i + 1}/{n})")
         try:
             res = read_perf_file(name, data, dept_exts, dayfirst)
+            flagged = merge_flagged(flagged, overflow_call_ids(name, data, mapping, rules, dayfirst))
         except (InvalidFileError, MissingColumnsError) as exc:
             audit.files_failed.append((name, str(exc)))
             continue
@@ -175,7 +179,11 @@ def process_ext_performance(
         before = len(legs)
         legs = legs.drop_duplicates(["ID", "Leg", "Extension"])
         audit.duplicates_removed = before - len(legs)
-    legs = legs[department_at(mapping, legs["Extension"], legs["Time"]) == department]  # in dept on that date
+    dept_on_date = department_at(mapping, legs["Extension"], legs["Time"])
+    if rules:  # inbound legs on an overflow extension in a transferred call belong to the overflow department
+        dept_on_date = apply_overflow(dept_on_date, legs["Extension"], legs["ID"], flagged, rules,
+                                      legs["Communication Type"] == "Inbound")
+    legs = legs[dept_on_date == department]  # in dept on that date
     if period is not None:  # the report covers the selected month only
         inside = (legs["Time"] >= period.start_time) & (legs["Time"] <= period.end_time)
         audit.outside_period = int((~inside).sum())

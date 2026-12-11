@@ -293,3 +293,116 @@ def test_transfer_report_without_dates_is_unchanged():
     pairs = {(r["From Department"], r["To Department"]): r["Transfers"] for _, r in res.detail.iterrows()}
     assert pairs == {("Complaints", "Finance"): 2, ("Complaints", "Customer Care"): 2}
     assert not any("Department change" in w for w in res.warnings)
+
+
+# ------------------------------------------------------------------ overflow department (Transfers From)
+from transfer_report.overflow import apply_overflow, transfer_overflow  # noqa: E402
+from transfer_report.mapping import list_departments, overflow_rules  # noqa: E402
+
+OVF = "Overflow - Complaints"
+
+
+def overflow_mapping(sources="Reception, Customer Care"):
+    return mapping_xlsx([("050", "Network Assessors", None, None), ("051", "Network Assessors", None, None),
+                         ("050", OVF, None, sources), ("051", OVF, None, sources),
+                         ("010", "Reception", None, None), ("020", "Complaints", None, None)],
+                        header=("Extension", "Department", "Effective From", "Transfers From"))
+
+
+def test_overflow_rows_are_not_duplicates_and_do_not_change_the_normal_department():
+    m, warnings = load_mapping(overflow_mapping())
+    assert warnings == [] and len(m) == 6
+    assert OVF in list_departments(m)
+    assert department_at(m, pd.Series(["050", "051", "010"])).tolist() == ["Network Assessors", "Network Assessors", "Reception"]
+    assert department_extensions(m, OVF) == {"050", "051"}
+    assert department_extensions(m, "Network Assessors") == {"050", "051"}
+    assert overflow_rules(m) == {OVF: {"exts": {"050", "051"}, "sources": {"Reception", "Customer Care"}}}
+
+
+def test_a_normal_duplicate_is_still_warned_about_when_overflow_rows_exist():
+    m, warnings = load_mapping(mapping_xlsx(
+        [("050", "A", None, None), ("050", "B", None, None), ("050", OVF, None, "Reception")],
+        header=("Extension", "Department", "Effective From", "Transfers From")))
+    assert len(warnings) == 1 and len(m) == 2
+
+
+def test_transfer_report_moves_direct_transfers_from_source_departments_to_the_overflow_department():
+    m, _ = load_mapping(overflow_mapping())
+    rules = overflow_rules(m)
+    to_dept = pd.Series(["Network Assessors"] * 3)
+    out = transfer_overflow(to_dept, pd.Series(["050", "050", "051"]),
+                            pd.Series(["Reception", "Finance", "Customer Care"]), rules)
+    assert out.tolist() == [OVF, "Network Assessors", OVF]
+
+
+def test_apply_overflow_only_touches_flagged_calls_on_overflow_extensions():
+    m, _ = load_mapping(overflow_mapping())
+    rules = overflow_rules(m)
+    dept = pd.Series(["Network Assessors", "Network Assessors", "Reception", "Network Assessors"])
+    out = apply_overflow(dept, pd.Series(["050", "050", "010", "050"]), pd.Series(["c1", "c2", "c1", "c1"]),
+                         {OVF: {"c1"}}, rules, pd.Series([True, True, True, False]))
+    assert out.tolist() == [OVF, "Network Assessors", "Reception", "Network Assessors"]
+
+
+# A call is flagged when it holds a transfer made by a source department; the transfer is an 'operate' event.
+def with_transfer(call, call_id, when, frm, to):
+    """Add an operate (blind transfer) event row to a call tuple built by cdr()."""
+    return call + (("operate", call_id, when, frm, to),)
+
+
+def cdr_with_transfers(calls, transfers):
+    """cdr() output plus event rows: layered like the real export (event header row, then ID|leg|eventid|type|json|time)."""
+    name, data = cdr(*calls)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    ws = wb.active
+    ws.append(["ID", "Call Leg ID", "Event ID", "Event Type", "Event Content", "Event Time"])
+    for call_id, leg_id, when, frm, to in transfers:
+        ws.append([call_id, leg_id, "1", "operate", '{"from":"%s","blind_to":"%s"}' % (frm, to), when])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return name, buf.getvalue()
+
+
+def ovf_calls():
+    t = "05/11/2026 10:00:00"
+    flagged = ("Inbound", "F1", t, [leg("F1", "F11", t, "Inbound", "+27111<0111>", "Rec 010<010>"),
+                                    leg("F1", "F12", t, "Inbound", "+27111<0111>", "Agent 050<050>")])
+    t2 = "06/11/2026 10:00:00"
+    plain = ("Inbound", "P1", t2, [leg("P1", "P11", t2, "Inbound", "+27222<0222>", "Agent 050<050>")])
+    t3 = "07/11/2026 10:00:00"
+    other = ("Inbound", "X1", t3, [leg("X1", "X11", t3, "Inbound", "+27333<0333>", "Compl 020<020>"),
+                                    leg("X1", "X12", t3, "Inbound", "+27333<0333>", "Agent 051<051>")])
+    return [flagged, plain, other], [("F1", "F11", t, "010", "050"),  # Reception -> 050 (flagged)
+                                       ("X1", "X11", t3, "020", "051")]  # Complaints -> 051 (not a source here)
+
+
+def test_call_reports_split_the_overflow_extensions_by_transferred_call():
+    m, _ = load_mapping(overflow_mapping())
+    calls, transfers = ovf_calls()
+    f = cdr_with_transfers(calls, transfers)
+    ids = lambda r: sorted(set(r.inbound["Call ID"]))  # noqa: E731
+    ovf = process_calls([f], m, OVF, period=NOV)
+    na = process_calls([f], m, "Network Assessors", period=NOV)
+    assert ids(ovf) == ["F1"] and ids(na) == ["P1", "X1"]
+    ev = process_ext_stats([f], m, None, OVF, period=NOV).all_calls.set_index("Extension")
+    nv = process_ext_stats([f], m, None, "Network Assessors", period=NOV).all_calls.set_index("Extension")
+    assert ev.loc["050", "Total Calls"] == 1 and ev.loc["051", "Total Calls"] == 0
+    assert nv.loc["050", "Total Calls"] == 1 and nv.loc["051", "Total Calls"] == 1
+    po = process_ext_performance([f], m, None, OVF, period=NOV).detail
+    pn = process_ext_performance([f], m, None, "Network Assessors", period=NOV).detail
+    assert sorted(po["ID"]) == ["F1"] and sorted(pn["ID"]) == ["P1", "X1"]
+
+
+def test_a_source_department_is_taken_from_the_mapping_row():
+    m, _ = load_mapping(overflow_mapping("Reception, Complaints"))
+    calls, transfers = ovf_calls()
+    f = cdr_with_transfers(calls, transfers)
+    assert sorted(set(process_calls([f], m, OVF, period=NOV).inbound["Call ID"])) == ["F1", "X1"]
+
+
+def test_reports_without_overflow_rows_are_unchanged_by_the_overflow_code():
+    calls, transfers = ovf_calls()
+    f = cdr_with_transfers(calls, transfers)
+    plain = mapping_xlsx([("050", "Network Assessors", None), ("051", "Network Assessors", None)])
+    m, _ = load_mapping(plain)
+    assert sorted(set(process_calls([f], m, "Network Assessors", period=NOV).inbound["Call ID"])) == ["F1", "P1", "X1"]

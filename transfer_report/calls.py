@@ -20,7 +20,8 @@ import pandas as pd
 
 from .errors import EmptyUploadError, InvalidFileError, MissingColumnsError, ReportError
 from .loader import DT_RE, parse_times
-from .mapping import department_at, department_extensions, moves_notice, normalise_extension
+from .mapping import department_at, department_extensions, moves_notice, normalise_extension, overflow_rules
+from .overflow import apply_overflow, overflow_call_ids
 from .overlap import file_label, find_overlaps, latest_first, overlap_warning
 
 ProgressFn = Callable[[float, str], None]
@@ -255,6 +256,10 @@ def read_calls_file(name: str, data: bytes, dept_exts: set[str], all_exts: set[s
     lg = lg[(_status(lg["status"]) == "ANSWERED") & lg["ext"].notna()]
     lg["talk_s"] = _seconds(lg["leg_talk"])
     lg["dept"] = dept_of(lg["ext"], parse_times(lg["c2"], dayfirst))
+    rules = overflow_rules(mapping) if dated else {}
+    if rules:  # legs on an overflow extension in a call transferred by a source department count for the overflow dept
+        lg["dept"] = apply_overflow(lg["dept"], lg["ext"], lg["id"],
+                                    overflow_call_ids(name, data, mapping, rules, dayfirst), rules)
     mine = lg[selected(lg["ext"], lg["dept"])].copy()
     # A queue/IVR leg overlaps in time with the agent leg that took the call, so talk time is summed over agent
     # legs when there are any, and over the system legs only when there are none.

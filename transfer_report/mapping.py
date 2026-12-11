@@ -1,5 +1,9 @@
 """Department mapping loader (department_mapping.xlsx) and template writer.
 
+A row with an optional ``Transfers From`` value (e.g. "Reception, Customer Care") is a *transfer-only* row: the extension
+keeps its normal department, but calls that reach it after a transfer made by one of the listed departments are
+attributed to the row's department instead (an overflow department). See overflow.py.
+
 The mapping has an optional ``Effective From`` column so an extension can move between departments part-way
 through a month. Each row applies from its date until the next row for the same extension takes over; a blank
 date means "from the beginning". Helpers below answer "which department was extension X in at time T?" so every
@@ -16,6 +20,7 @@ import pandas as pd
 from .errors import MappingError
 
 EFFECTIVE = "Effective From"
+TRANSFERS_FROM = "Transfers From"  # optional: a row with this set is a transfer-only (overflow) row, see below
 _EARLIEST = pd.Timestamp.min  # stands in for a blank Effective From ("applies from the beginning")
 
 SAMPLE_MAPPING = {
@@ -83,7 +88,8 @@ def load_mapping(source: Path | str | BinaryIO) -> tuple[pd.DataFrame, list[str]
     for df in sheets.values():
         df.columns = [str(c).strip() for c in df.columns]
         if {"Extension", "Department"}.issubset(df.columns):
-            keep = ["Extension", "Department"] + ([EFFECTIVE] if EFFECTIVE in df.columns else [])
+            keep = (["Extension", "Department"] + ([EFFECTIVE] if EFFECTIVE in df.columns else [])
+                    + ([TRANSFERS_FROM] if TRANSFERS_FROM in df.columns else []))
             frame = df[keep].copy()
             break
     if frame is None:
@@ -100,17 +106,57 @@ def load_mapping(source: Path | str | BinaryIO) -> tuple[pd.DataFrame, list[str]
     if frame.empty:
         raise MappingError("The department mapping file contains no usable rows.")
     frame[EFFECTIVE] = _parse_effective(frame)
+    if TRANSFERS_FROM in frame.columns:
+        frame[TRANSFERS_FROM] = _clean_sources(frame[TRANSFERS_FROM])
 
     warnings: list[str] = []
-    dupes = frame[frame.duplicated(["Extension", EFFECTIVE], keep=False)]
+    only = _transfer_only(frame)
+    regular = frame[~only]  # transfer-only rows may repeat an extension; only normal rows are checked for repeats
+    dupes = regular[regular.duplicated(["Extension", EFFECTIVE], keep=False)]
     if not dupes.empty:
         warnings.append(
             f"{dupes['Extension'].nunique()} extension(s) appear more than once in the mapping with the same "
             f"'{EFFECTIVE}' date (or no date); the first entry was used. To record a move between departments, "
             f"add a second row for the extension with the date the move took effect."
         )
-        frame = frame.drop_duplicates(["Extension", EFFECTIVE], keep="first")
+        frame = frame.drop(regular.index[regular.duplicated(["Extension", EFFECTIVE], keep="first")])
+    if only.any():
+        frame = frame.drop(frame[_transfer_only(frame)].index[
+            frame[_transfer_only(frame)].duplicated(["Extension", "Department", EFFECTIVE], keep="first")])
     return frame.reset_index(drop=True), warnings
+
+
+def _clean_sources(series: pd.Series) -> pd.Series:
+    """'Reception , Customer Care' -> 'Reception, Customer Care'; blank -> NaN."""
+    def one(v):
+        if pd.isna(v):
+            return np.nan
+        parts = [p.strip() for p in str(v).split(",") if p.strip()]
+        return ", ".join(parts) if parts else np.nan
+    return series.map(one).astype(object)
+
+
+def _transfer_only(mapping: pd.DataFrame) -> pd.Series:
+    """Rows that are overflow rows (a 'Transfers From' value is set). All False when there is no such column."""
+    if TRANSFERS_FROM not in mapping.columns:
+        return pd.Series(False, index=mapping.index)
+    return mapping[TRANSFERS_FROM].notna()
+
+
+def regular_rows(mapping: pd.DataFrame) -> pd.DataFrame:
+    """The mapping without its transfer-only rows (what 'which department is extension X in' is answered from)."""
+    return mapping[~_transfer_only(mapping)] if TRANSFERS_FROM in mapping.columns else mapping
+
+
+def overflow_rules(mapping: pd.DataFrame) -> dict[str, dict]:
+    """{overflow department: {'exts': set of extensions, 'sources': set of departments whose transfers count}}."""
+    rules: dict[str, dict] = {}
+    only = mapping[_transfer_only(mapping)]
+    for _, r in only.iterrows():
+        rule = rules.setdefault(r["Department"], {"exts": set(), "sources": set()})
+        rule["exts"].add(r["Extension"])
+        rule["sources"].update(p.strip() for p in str(r[TRANSFERS_FROM]).split(",") if p.strip())
+    return rules
 
 
 def _parse_effective(frame: pd.DataFrame) -> pd.Series:
@@ -147,6 +193,7 @@ def department_at(mapping: pd.DataFrame, extensions: pd.Series, when: pd.Series 
     blank date means from the beginning. A missing time uses the extension's latest row. With no dated rows
     this is a plain extension -> department lookup, exactly as before dates were supported.
     """
+    mapping = regular_rows(mapping)
     dates = _effective(mapping)
     if not dates.notna().any():
         return extensions.map(dict(zip(mapping["Extension"], mapping["Department"])))
@@ -175,20 +222,24 @@ def department_at(mapping: pd.DataFrame, extensions: pd.Series, when: pd.Series 
 def department_extensions(mapping: pd.DataFrame, department: str, period: pd.Period | None = None) -> set[str]:
     """Extensions that belong to ``department``: at any time when no period is given, otherwise at any point
     during that month (so an extension that has moved out before the month starts is not listed)."""
+    rule = overflow_rules(mapping).get(department)
+    extra = set(rule["exts"]) if rule else set()  # an overflow department's extensions belong to other departments too
+    mapping = regular_rows(mapping)
     own = mapping["Department"] == department
     dates = _effective(mapping)
     if period is None or not dates.notna().any():
-        return set(mapping.loc[own, "Extension"])
+        return set(mapping.loc[own, "Extension"]) | extra
     rows = pd.DataFrame({"Extension": mapping["Extension"], "Department": mapping["Department"],
                          "_from": dates.fillna(_EARLIEST)}).sort_values(["Extension", "_from"], kind="stable")
     rows["_to"] = rows.groupby("Extension")["_from"].shift(-1)  # NaT = still applies
     inside = ((rows["Department"] == department) & (rows["_from"] <= period.end_time)
               & (rows["_to"].isna() | (rows["_to"] > period.start_time)))
-    return set(rows.loc[inside, "Extension"])
+    return set(rows.loc[inside, "Extension"]) | extra
 
 
 def moves_notice(mapping: pd.DataFrame, period: pd.Period | None, department: str | None = None) -> list[str]:
     """A one-line notice (or none) naming the department changes that take effect inside the report month."""
+    mapping = regular_rows(mapping)
     dates = _effective(mapping)
     if period is None or not dates.notna().any():
         return []

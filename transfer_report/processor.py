@@ -12,7 +12,8 @@ from .errors import EmptyUploadError, InvalidFileError, MissingColumnsError, NoT
 from .calls import coverage_warning, merge_days
 from .loader import NO_LEG, parse_times, read_cdr_file
 from .overlap import file_label, find_overlaps, latest_first, overlap_warning
-from .mapping import department_at, moves_notice, normalise_extension
+from .mapping import department_at, moves_notice, normalise_extension, overflow_rules
+from .overflow import transfer_overflow
 
 ProgressFn = Callable[[float, str], None]
 MATCH_BOTH, MATCH_EITHER = "both", "either"
@@ -198,6 +199,10 @@ def process_files(
     when = parse_times(data["Time"], dayfirst)
     data["From Department"] = department_at(mapping, data["TransferFrom"], when)
     data["To Department"] = department_at(mapping, data["TransferTo"], when)
+    rules = overflow_rules(mapping)
+    if rules:  # transfers from an overflow department's source departments to its extensions
+        data["To Department"] = transfer_overflow(data["To Department"], data["TransferTo"],
+                                                  data["From Department"], rules)
 
     unmapped_summary, unmapped_records = summarise_unmapped(data)
     mapped = data.dropna(subset=["From Department", "To Department"])

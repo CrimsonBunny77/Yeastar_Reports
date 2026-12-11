@@ -22,7 +22,8 @@ from .overlap import file_label, find_overlaps, latest_first, overlap_warning
 from .config import NOT_COMPLETED
 from .errors import EmptyUploadError, InvalidFileError, MissingColumnsError, ReportError
 from .hours import OFFICE, OUTSIDE, OfficeHours
-from .mapping import department_at, department_extensions, moves_notice, normalise_extension
+from .mapping import department_at, department_extensions, moves_notice, normalise_extension, overflow_rules
+from .overflow import apply_overflow, merge_flagged, overflow_call_ids
 
 ProgressFn = Callable[[float, str], None]
 
@@ -199,6 +200,8 @@ def process_ext_stats(
     dept_exts = set(extensions)
     report = progress or (lambda *_: None)
 
+    rules = overflow_rules(mapping)
+    flagged: dict = {}
     audit = ExtAudit()
     frames = []
     firsts: list = []
@@ -208,6 +211,7 @@ def process_ext_stats(
         report(0.05 + 0.70 * i / n, f"Reading {name} ({i + 1}/{n})")
         try:
             res = read_ext_file(name, data, dept_exts, include_internal, dayfirst)
+            flagged = merge_flagged(flagged, overflow_call_ids(name, data, mapping, rules, dayfirst))
         except (InvalidFileError, MissingColumnsError) as exc:
             audit.files_failed.append((name, str(exc)))
             continue
@@ -232,7 +236,11 @@ def process_ext_stats(
         before = len(events)
         events = events.drop_duplicates(["Call ID", "Leg", "Extension", "Side"])
         audit.duplicates_removed = before - len(events)
-    events = events[department_at(mapping, events["Extension"], events["Time"]) == department]  # in dept on that date
+    dept_on_date = department_at(mapping, events["Extension"], events["Time"])
+    if rules:  # inbound legs on an overflow extension in a transferred call belong to the overflow department
+        dept_on_date = apply_overflow(dept_on_date, events["Extension"], events["Call ID"], flagged, rules,
+                                      events["Direction"] == "Inbound")
+    events = events[dept_on_date == department]  # in dept on that date
     if period is not None:  # the report covers the selected month only (like the PBX report)
         inside = (events["Time"] >= period.start_time) & (events["Time"] <= period.end_time)
         audit.outside_period = int((~inside).sum())
