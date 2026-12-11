@@ -160,7 +160,8 @@ def build_queue_pdf(res: QueueResult, title: str = DEFAULT_TITLE, logo: bytes | 
                          [6.2 * cm, 1.8 * cm, 7.2 * cm, 2.3 * cm, 2.1 * cm, 2.3 * cm, 2.2 * cm, 2.2 * cm],
                          right=(3, 4, 5, 6, 7))]
     story += [Spacer(1, 0.15 * cm),
-              Paragraph("Calls Received = queue visits that rang the agent's phone (counted once per visit). Answered "
+              Paragraph("Direct members of each queue only (per the queue members file). Calls Received = queue visits "
+                        "that rang the agent's phone (counted once per visit). Answered "
                         "= the agent answered. Abandoned = the caller hung up and no agent answered. Unanswered = "
                         "rung but not answered (the queue rang out or another agent answered). Answer Rate % = "
                         "Answered / Calls Received. Agents ring in parallel, so rows do not add up to the queue's "
