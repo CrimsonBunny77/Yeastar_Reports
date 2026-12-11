@@ -633,6 +633,12 @@ def render_queue_overflow():
                    f"{res.min_ring_s} second(s) or less are not counted.")
         st.markdown("**Unique calls by final status** (how the whole call ended)")
         st.dataframe(res.final, use_container_width=True, hide_index=True)
+        st.markdown("**By agent** (queue visits that rang each agent's phone, per queue)")
+        st.dataframe(res.agents, use_container_width=True, hide_index=True,
+                     column_config={"Answer Rate %": st.column_config.NumberColumn("Answer Rate %", format="%.2f%%")})
+        st.caption("Calls Received counts queue visits that rang the agent (once per visit). Answered = the agent "
+                   "answered; Abandoned = the caller hung up and no agent answered; Unanswered = rung but not "
+                   "answered. Agents ring in parallel, so rows do not add up to the queue's Total Calls.")
     with tabs[1]:
         st.dataframe(res.routing, use_container_width=True, hide_index=True)
         st.caption("Counts queue visits (they add up to the Visits column). A manual transfer is never counted as "

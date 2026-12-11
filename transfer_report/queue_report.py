@@ -12,10 +12,12 @@ from reportlab.platypus import CondPageBreak, PageBreak, Paragraph, SimpleDocTem
 from .calls_report import DT_FMT, _section, _table, _trim, safe_filename
 from .overlap import overlap_note
 from .pdf_report import H1, H2, NOTE, PAGE, SUB, TITLE, _logo_flowable, _make_footer
-from .queue_overflow import (DETAIL_COLS, FINAL_COLS, OUTSIDE_COLS, PERCENT_COLS, QueueResult, ROUTING_COLS,
-                             ROUTING_TYPES, SUMMARY_COLS)
+from .queue_mapping import queue_label
+from .queue_overflow import (AGENT_COLS, DETAIL_COLS, FINAL_COLS, OUTSIDE_COLS, PERCENT_COLS, QueueResult,
+                             ROUTING_COLS, ROUTING_TYPES, SUMMARY_COLS)
 
 DEFAULT_TITLE = "Queue Overflow Report"
+EXCEPTION_PDF_ROWS = 100  # the PDF shows a count by type and this many exception rows; the Excel file has them all
 
 
 def queue_filename(title: str, period: pd.Period, ext: str) -> str:
@@ -56,10 +58,15 @@ def _routing_rows(df: pd.DataFrame) -> list[list]:
             for _, r in df.iterrows()]
 
 
-def _detail_rows(df: pd.DataFrame) -> list[list]:
-    return [[r["Time"].strftime(DT_FMT) if pd.notna(r["Time"]) else "", r["Call ID"], r["Caller"], r["Queue Number"],
-             _trim(r["Agent"], 30), r["Status"], r["Ring Duration"], r["Talk Duration"], r["Routing Type"],
-             r["Final Status"]] for _, r in df.iterrows()]
+def _agent_rows(df: pd.DataFrame) -> list[list]:
+    return [[_trim(r["Agent"], 38), r["Extension"], _trim(queue_label(r["Queue Number"], r["Queue"]), 44),
+             _int(r["Calls Received"]), _int(r["Answered"]), _int(r["Unanswered"]), _int(r["Abandoned"]),
+             f"{r['Answer Rate %']:.1f}%"] for _, r in df.iterrows()]
+
+
+def _exception_count_rows(df: pd.DataFrame) -> list[list]:
+    g = df.groupby("Type").agg(Records=("Type", "size"), Calls=("Call ID", lambda s: s[s != ""].nunique()))
+    return [[_trim(t, 70), _int(r["Records"]), _int(r["Calls"])] for t, r in g.iterrows()]
 
 
 def _exception_rows(df: pd.DataFrame) -> list[list]:
@@ -143,18 +150,37 @@ def build_queue_pdf(res: QueueResult, title: str = DEFAULT_TITLE, logo: bytes | 
                          _summary_rows(res.outside_summary), w, right=tuple(range(2, len(SUMMARY_COLS)))),
                   PageBreak()]
 
-    # Detail, exceptions
-    _section(story, "Call detail (one row per queue visit)", res.detail, _detail_rows,
-             ["Time", "Call ID", "Caller", "Queue", "Agent", "Status", "Ring", "Talk", "Routing Type", "Final Status"],
-             [3.2 * cm, 3.9 * cm, 2.7 * cm, 1.5 * cm, 3.7 * cm, 1.9 * cm, 1.7 * cm, 1.7 * cm, 2.9 * cm, 2.4 * cm],
-             (),
-             "Oldest first; Time is when the call entered the queue. Routing notes, call type, hold time and "
-             "filters are in the Excel file.")
-    story.append(PageBreak())
-    _section(story, "Exceptions to review", res.exceptions, _exception_rows,
-             ["Type", "Queue", "Call ID", "Call Time", "Detail"],
-             [6.0 * cm, 1.5 * cm, 3.9 * cm, 3.2 * cm, 11.6 * cm], (),
-             "Calls and queue-mapping rows that need a look. They are shown here rather than dropped silently.")
+    # Summary by agent (replaces the per-visit call detail, which is in the Excel file)
+    story += [Paragraph("Summary by agent", H1)]
+    if res.agents.empty:
+        story += [Paragraph("No agent ring events were found for the counted queue visits.", NOTE)]
+    else:
+        story += [_table(["Agent", "Ext", "Queue", "Calls\nReceived", "Answered", "Unanswered", "Abandoned",
+                          "Answer\nRate %"], _agent_rows(res.agents),
+                         [6.2 * cm, 1.8 * cm, 7.2 * cm, 2.3 * cm, 2.1 * cm, 2.3 * cm, 2.2 * cm, 2.2 * cm],
+                         right=(3, 4, 5, 6, 7))]
+    story += [Spacer(1, 0.15 * cm),
+              Paragraph("Calls Received = queue visits that rang the agent's phone (counted once per visit). Answered "
+                        "= the agent answered. Abandoned = the caller hung up and no agent answered. Unanswered = "
+                        "rung but not answered (the queue rang out or another agent answered). Answer Rate % = "
+                        "Answered / Calls Received. Agents ring in parallel, so rows do not add up to the queue's "
+                        "Total Calls. Call-by-call detail is in the Excel file.", NOTE),
+              PageBreak()]
+
+    # Exceptions: a count by type, then the first rows only
+    story += [Paragraph("Exceptions to review", H1)]
+    if res.exceptions.empty:
+        story += [Paragraph("No exceptions.", NOTE)]
+    else:
+        story += [_table(["Type", "Records", "Calls"], _exception_count_rows(res.exceptions),
+                         [14 * cm, 3 * cm, 3 * cm], right=(1, 2)), Spacer(1, 0.4 * cm)]
+        shown = res.exceptions.head(EXCEPTION_PDF_ROWS)
+        _section(story, "First exceptions", shown, _exception_rows,
+                 ["Type", "Queue", "Call ID", "Call Time", "Detail"],
+                 [6.0 * cm, 1.5 * cm, 3.9 * cm, 3.2 * cm, 11.6 * cm], (),
+                 "Calls and queue-mapping rows that need a look. They are shown here rather than dropped silently."
+                 + (f" Showing the first {len(shown):,} of {len(res.exceptions):,}; the Excel file lists every "
+                    "exception." if len(res.exceptions) > len(shown) else ""))
 
     # Audit
     a = res.audit
@@ -189,7 +215,7 @@ def build_queue_pdf(res: QueueResult, title: str = DEFAULT_TITLE, logo: bytes | 
 
 
 def build_queue_xlsx(res: QueueResult, title: str = DEFAULT_TITLE, generated: datetime | None = None) -> bytes:
-    """Excel workbook: Summary, By queue, Routing type, Final status, Detail (filterable), Exceptions, Definitions."""
+    """Excel workbook: Summary, By queue, By agent, Routing type, Final status, Detail (filterable), Exceptions, Definitions."""
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
@@ -214,6 +240,7 @@ def build_queue_xlsx(res: QueueResult, title: str = DEFAULT_TITLE, generated: da
     sheets = {
         "Summary": pd.DataFrame(summary, columns=["Measure", "Value"]).astype({"Value": str}),
         "By queue": res.summary,
+        "By agent": res.agents[AGENT_COLS],
         "Routing type": res.routing,
         "Final status": res.final,
         "Detail": res.detail[DETAIL_COLS],
@@ -221,7 +248,7 @@ def build_queue_xlsx(res: QueueResult, title: str = DEFAULT_TITLE, generated: da
         "Definitions": pd.DataFrame(res.definitions, columns=["Term", "Definition"]),
     }
     if res.office_hours:
-        sheets = {**{k: sheets[k] for k in ("Summary", "By queue", "Routing type", "Final status")},
+        sheets = {**{k: sheets[k] for k in ("Summary", "By queue", "By agent", "Routing type", "Final status")},
                   "Outside office hours": res.outside, "Outside hours by queue": res.outside_summary,
                   "Detail": sheets["Detail"], "Outside hours detail": res.outside_detail[DETAIL_COLS],
                   **{k: sheets[k] for k in ("Exceptions", "Definitions")}}

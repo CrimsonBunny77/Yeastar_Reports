@@ -77,6 +77,10 @@ DETAIL_COLS = ["Call ID", "Time", "Caller", "Agent", "Status", "Ring Duration", 
                "Routing Type", "Routing Note", "Final Status", "Answered by Queue Agent", "Overflowed To",
                "Office Hours", "Source File"]
 OUTSIDE_COLS = ["Period", "Total Calls"] + VISIT_COLS + ["Unique Calls"]
+# One row per agent per queue: how many queue visits rang that agent's phone and how each ended for that agent.
+AGENT_COLS = ["Agent", "Extension", "Queue Number", "Queue", "Calls Received", "Answered", "Unanswered", "Abandoned",
+              "Answer Rate %"]
+AGENT_PERCENT_COLS = ["Answer Rate %"]
 EXCEPTION_COLS = ["Type", "Queue Number", "Queue", "Call ID", "Call Time", "Detail", "Source File"]
 
 # Header names the reader needs. The summary, leg and event blocks each have their own header row and Yeastar
@@ -135,6 +139,15 @@ def definitions(period: pd.Period | None = None, min_ring_s: int = MIN_RING_S,
                                     "ANSWERED (or has no queue leg) but no agent the queue rang has a matching "
                                     "answered leg (for example the call was answered by call pickup); listed as an "
                                     "exception. Counted as calls with at least one Yes visit to that queue."),
+        ("By agent", "One row per agent per queue, from the queue's member-dial events in the CDR (the queue mapping "
+                     "lists queues, not agents). Calls Received = queue visits during which the agent's phone was "
+                     "rung (a visit counts once per agent even if the agent was rung in several rounds). Answered = "
+                     "the agent answered that visit. Abandoned = the caller hung up during a visit the agent was rung "
+                     "for and no agent answered. Unanswered = the agent was rung but did not answer and the visit was "
+                     "not abandoned (the queue rang out, or another agent answered). Received = Answered + Unanswered "
+                     "+ Abandoned. Answer Rate % = Answered / Calls Received. Agents are rung in parallel, so agent "
+                     "rows do not add up to the queue's Total Calls. The same month, minimum ring time and office "
+                     "hours rules apply as to the other tables."),
         ("Routing type counts", "The routing-type table counts queue visits, so the types add up to the Visits "
                                 "column (which equals Total calls)."),
         ("Overflowed out", "Calls whose visit to this queue was followed by an automatic overflow into another "
@@ -180,6 +193,7 @@ class QueueResult:
     outside_detail: pd.DataFrame | None = None
     outside: pd.DataFrame | None = None
     outside_summary: pd.DataFrame | None = None
+    agents: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=AGENT_COLS))  # per agent per queue
 
     @property
     def stats(self) -> dict:
@@ -337,6 +351,8 @@ class QueueFile:
     last_call: pd.Timestamp | None = None
     call_days: dict = field(default_factory=dict)
     call_ids: frozenset = field(default_factory=frozenset)
+    # every agent the queue rang on each visit: Call ID, Position (visit order on the call), Agent No, Agent Name, Won
+    attempts: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def read_queue_file(name: str, data: bytes, dayfirst: bool = True) -> QueueFile:
@@ -386,6 +402,7 @@ def read_queue_file(name: str, data: bytes, dayfirst: bool = True) -> QueueFile:
         "agent": att_src["j"].map(lambda d: _num(d.get("to"))).values,
         "answered": att_src["j"].map(lambda d: "ring_duration" not in d).values,
     })
+    att_all = att  # every member-dial attempt, answered or rung out (used for the by-agent summary)
     att = att[att["answered"]]
 
     # ---- calls whose summary lists queues but whose routing events are missing: keep them, as Undetermined
@@ -515,6 +532,22 @@ def read_queue_file(name: str, data: bytes, dayfirst: bool = True) -> QueueFile:
     # the PBX names an agent only on answered visits
     ent["agent_text"] = np.where(ent["l_status"] == "ANSWERED", ent["agent_text"], "")
 
+    # ---- every agent the queue rang during each visit, and whether that agent won (answered) the visit
+    wa = ent[["vid", "id", "k", "t", "win_end"]].merge(att_all[["id", "a_t", "agent"]], on="id")
+    wa = wa[(wa["a_t"] >= wa["t"] - pad) & (wa["a_t"] <= wa["win_end"] + pad) & (wa["agent"] != "")]
+    wa = wa.drop_duplicates(["vid", "agent"])  # one visit counts once per agent, however many rounds rang them
+    winners = w[["vid", "agent"]].assign(_won=True)
+    wa = wa.merge(winners, on=["vid", "agent"], how="left")
+    visit_answered = ent.set_index("vid")["l_status"].eq("ANSWERED")
+    wa["won"] = wa["_won"].eq(True) & wa["vid"].map(visit_answered).fillna(False).astype(bool)
+    agent_names = lg[["ext"]].assign(name=_agent(lg["to"]))
+    agent_names = agent_names[agent_names["ext"].notna() & (agent_names["name"] != "")
+                              & ~agent_names["name"].str.lower().str.contains("|".join(SYSTEM_WORDS), regex=True)]
+    agent_names = agent_names.drop_duplicates("ext").set_index("ext")["name"]
+    attempts = pd.DataFrame({"Call ID": wa["id"].values, "Position": (wa["k"] + 1).astype(int).values,
+                             "Agent No": wa["agent"].values, "Agent Name": wa["agent"].map(agent_names).fillna("").values,
+                             "Won": wa["won"].values})
+
     # ---- attach the call-level fields
     info = pd.DataFrame({
         "id": summ["id"].values, "Call Time": summ["t"].values, "Caller": _clean_number(summ["frm"]).values,
@@ -534,7 +567,7 @@ def read_queue_file(name: str, data: bytes, dayfirst: bool = True) -> QueueFile:
         "Talk S": out["talk_s"], "Hold S": out["hold_s"],
     }).reset_index(drop=True)
     return QueueFile(name, rows, len(summ), visits, pd.concat(exc, ignore_index=True) if exc else pd.DataFrame(),
-                     first_call, last_call, days, call_ids)
+                     first_call, last_call, days, call_ids, attempts)
 
 
 # ------------------------------------------------------------------ combining files
@@ -581,6 +614,35 @@ def _summarise(sel: pd.DataFrame, queues: pd.DataFrame, names: dict) -> tuple[pd
     f_rows.append(f)
     return (pd.DataFrame(s_rows, columns=SUMMARY_COLS), pd.DataFrame(r_rows, columns=ROUTING_COLS),
             pd.DataFrame(f_rows, columns=FINAL_COLS))
+
+
+def agent_table(visits: pd.DataFrame, attempts: pd.DataFrame) -> pd.DataFrame:
+    """Per agent per queue: queue visits that rang the agent (Calls Received) and how each ended for that agent.
+
+    visits: the counted queue visits (so the month, minimum ring time and office-hours rules already apply).
+    Answered = the agent won the visit; Abandoned = no one answered and the caller hung up; Unanswered = the rest.
+    """
+    empty = pd.DataFrame(columns=AGENT_COLS)
+    if attempts.empty or visits.empty:
+        return empty
+    m = attempts.merge(visits[["Call ID", "Position", "_f", "Queue Number", "Queue", "Status"]],
+                       on=["Call ID", "Position", "_f"])
+    if m.empty:
+        return empty
+    m["Outcome"] = np.where(m["Won"], "Answered", np.where(m["Status"] == "Abandoned", "Abandoned", "Unanswered"))
+    rows = []
+    for (qno, queue, ext), g in m.groupby(["Queue Number", "Queue", "Agent No"], sort=False):
+        name = next((n for n in g["Agent Name"] if n), "")
+        received = len(g)
+        answered = int((g["Outcome"] == "Answered").sum())
+        rows.append({"Agent": name or ext, "Extension": ext, "Queue Number": qno, "Queue": queue,
+                     "Calls Received": received, "Answered": answered,
+                     "Unanswered": int((g["Outcome"] == "Unanswered").sum()),
+                     "Abandoned": int((g["Outcome"] == "Abandoned").sum()),
+                     "Answer Rate %": round(100 * answered / received, 2) if received else 0.0})
+    out = pd.DataFrame(rows, columns=AGENT_COLS)
+    return out.sort_values(["Queue Number", "Extension"], key=lambda s: s.map(lambda x: (len(str(x)), str(x))),
+                           kind="stable").reset_index(drop=True)
 
 
 def process_queue_overflow(
@@ -639,10 +701,13 @@ def process_queue_overflow(
         for i in order:
             for cid in parsed[i].call_ids:
                 owner.setdefault(cid, i)
-    visit_parts, exc_parts = [], []
+    visit_parts, exc_parts, attempt_parts = [], [], []
     for i in order:
         f = parsed[i]
         v = f.visits.assign(**{"Source File": f.name, "_f": i})
+        if len(f.attempts):
+            a = f.attempts.assign(_f=i)
+            attempt_parts.append(a[a["Call ID"].map(owner) == i] if dedupe else a)
         if dedupe and len(v):
             keep = v["Call ID"].map(owner) == i
             dropped = v.loc[~keep, "Call ID"].drop_duplicates()
@@ -757,6 +822,7 @@ def process_queue_overflow(
     out_sel = sel[sel["Office Hours"] != OFFICE].reset_index(drop=True)
     sel = sel[sel["Office Hours"] == OFFICE].reset_index(drop=True)
     summary, routing, final = _summarise(sel, queues, names)
+    agents = agent_table(sel, pd.concat(attempt_parts, ignore_index=True) if attempt_parts else pd.DataFrame())
     keep_cols = DETAIL_COLS + ["_ckey", "Position", "Next Routing Type"]
     detail = sel[keep_cols]
     outside = outside_summary = outside_detail = None
@@ -785,7 +851,7 @@ def process_queue_overflow(
     if progress:
         progress(0.93, "Done reading.")
     return QueueResult(period, queues, summary, routing, detail.reset_index(drop=True), exceptions, audit, warnings,
-                       final, min_ring_s, office_hours, outside_detail, outside, outside_summary)
+                       final, min_ring_s, office_hours, outside_detail, outside, outside_summary, agents)
 
 
 # ------------------------------------------------------------------ filtering (used by the app's detail table)
