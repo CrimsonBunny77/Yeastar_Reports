@@ -264,7 +264,7 @@ def test_outputs_build():
     pdf, xlsx = build_queue_pdf(res, "Queue Overflow Report"), build_queue_xlsx(res, "Queue Overflow Report")
     assert pdf[:5] == b"%PDF-" and xlsx[:2] == b"PK"
     sheets = pd.read_excel(io.BytesIO(xlsx), sheet_name=None, dtype=str)
-    assert list(sheets) == ["Summary", "By queue", "Routing type", "Final status", "Detail", "Exceptions",
+    assert list(sheets) == ["Summary", "By queue", "By agent", "Routing type", "Final status", "Detail", "Exceptions",
                            "Definitions"]
     assert {"Call ID", "Time", "Status", "Routing Type", "Routing Note",
             "Answered by Queue Agent"} <= set(sheets["Detail"].columns)
@@ -305,3 +305,57 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_agent_summary_and_short_pdf():
+    # X: caller abandons while agent 103 is being rung in 801
+    x = make_call("X", D + timedelta(minutes=110), status="ABANDONED", queues="Queue 1<801>",
+                  legs=[(0, Q1, "ABANDONED")],
+                  events=[(0, "basic", route("801")), (0, "queue", entry("801", 15)),
+                          (0, "queue", {"to": "103", "ring_duration": 15, "round_id": 1})])
+    res = run([("one.xlsx", workbook(*scenario_calls(), x))])
+    a = res.agents.set_index(["Queue Number", "Extension"])
+    # 101 in 801: rung on A (answered), B (rang out), C (answered)
+    r = a.loc[("801", "101")]
+    assert (r["Calls Received"], r["Answered"], r["Unanswered"], r["Abandoned"]) == (3, 2, 1, 0)
+    assert r["Answer Rate %"] == 66.67 and r["Agent"] == "Agent One"
+    r = a.loc[("810", "102")]
+    assert (r["Calls Received"], r["Answered"], r["Unanswered"], r["Abandoned"], r["Answer Rate %"]) == (1, 1, 0, 0, 100.0)
+    r = a.loc[("801", "103")]
+    assert (r["Calls Received"], r["Answered"], r["Unanswered"], r["Abandoned"]) == (1, 0, 0, 1)
+    assert r["Agent"] == "103"  # never answered, so the CDR gives no name
+    assert (a["Calls Received"] == a[["Answered", "Unanswered", "Abandoned"]].sum(axis=1)).all()
+    # agent answers agree with the queue summary's "answered by queue agent" visits
+    assert a.loc["801", "Answered"].sum() == 2 and a.loc["810", "Answered"].sum() == 1
+    pdf = build_queue_pdf(res)
+    assert pdf[:4] == b"%PDF"
+    assert "By agent" in pd.ExcelFile(io.BytesIO(build_queue_xlsx(res))).sheet_names
+
+
+def test_agent_summary_direct_members_only():
+    x = make_call("X", D + timedelta(minutes=110), status="ABANDONED", queues="Queue 1<801>",
+                  legs=[(0, Q1, "ABANDONED")],
+                  events=[(0, "basic", route("801")), (0, "queue", entry("801", 15)),
+                          (0, "queue", {"to": "103", "ring_duration": 15, "round_id": 1}),
+                          (0, "queue", {"to": "104", "ring_duration": 15, "round_id": 1})])
+    # members: 'agent  ONE' differs in case/spacing; 103 is only named by the extension names file; 104 is not a
+    # member; 'Ghost Member' never rang; 'Agent Two' is a member of 810 only
+    members = pd.DataFrame({"Queue Number": ["801", "801", "801", "810"],
+                            "Agent": ["agent  ONE", "Third-Agent", "Ghost Member", "Agent Two"]})
+    names = pd.DataFrame({"Extension": ["103", "104"], "Name": ["Third Agent", "Not A Member"]})
+    res = process_queue_overflow([("one.xlsx", workbook(*scenario_calls(), x))], MAP, ["801", "810"], ISSUES,
+                                 period=pd.Period("2026-10"), queue_members=members, ext_names=names)
+    a = res.agents.set_index(["Queue Number", "Agent"])
+    assert set(a.index) == {("801", "agent  ONE"), ("801", "Third-Agent"), ("801", "Ghost Member"),
+                            ("810", "Agent Two")}
+    r = a.loc[("801", "agent  ONE")]
+    assert (r["Extension"], r["Calls Received"], r["Answered"], r["Unanswered"]) == ("101", 3, 2, 1)
+    r = a.loc[("801", "Third-Agent")]
+    assert (r["Extension"], r["Calls Received"], r["Abandoned"]) == ("103", 1, 1)
+    r = a.loc[("801", "Ghost Member")]
+    assert (r["Extension"], r["Calls Received"], r["Answer Rate %"]) == ("", 0, 0.0)
+    assert any("Ghost Member" in w for w in res.warnings)
+    assert not any("Agent Two" in w or "agent  ONE" in w for w in res.warnings)
+    # Agent One (101) rang in 801 only, so is not shown under 810; 104 (not a member) is excluded everywhere
+    assert "104" not in set(res.agents["Extension"])
+    assert build_queue_pdf(res)[:4] == b"%PDF"

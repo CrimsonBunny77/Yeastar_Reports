@@ -22,7 +22,7 @@ from transfer_report.ext_stats import process_ext_stats
 from transfer_report.ext_stats_report import (DEFAULT_TITLE as EXT_TITLE, build_ext_stats_pdf,
                                               build_ext_stats_xlsx, ext_filename)
 from transfer_report.config import (DEFAULT_CDR_DIR, DEFAULT_EXCLUDED_DAYS_PATH, DEFAULT_MAPPING_PATH,
-                                    DEFAULT_QUEUE_MAPPING_PATH)
+                                    DEFAULT_QUEUE_MAPPING_PATH, DEFAULT_QUEUE_MEMBERS_PATH)
 from transfer_report.hours import (CLOSED, DAY_TYPES, DEFAULT_END, DEFAULT_START, build_office_hours, days_for_year,
                                    load_days, save_days)
 from transfer_report.errors import MappingError, ReportError
@@ -31,6 +31,7 @@ from transfer_report.mapping import create_template, list_departments, load_mapp
 from transfer_report.pdf_report import build_pdf, prepare_logo, report_filename
 from transfer_report.processor import MATCH_BOTH, MATCH_EITHER, process_files
 from transfer_report.queue_mapping import load_queue_mapping, queue_label
+from transfer_report.queue_members import load_queue_members
 from transfer_report.queue_overflow import DETAIL_COLS as QUEUE_DETAIL_COLS
 from transfer_report.queue_overflow import MIN_RING_S, PERCENT_COLS, ROUTING_TYPES, filter_detail, process_queue_overflow
 from transfer_report.queue_report import (DEFAULT_TITLE as QUEUE_TITLE, build_queue_pdf, build_queue_xlsx,
@@ -60,6 +61,7 @@ st.caption({
 # ---------------------------------------------------------------- sidebar
 mapping, map_warnings, departments = None, [], []
 queue_map, queue_warnings, queue_issues, queues = None, [], None, []
+queue_members = None
 with st.sidebar:
     st.header("Settings")
     if QUEUE:
@@ -68,6 +70,11 @@ with st.sidebar:
             "Override queue mapping (.xlsx)", type=["xlsx"],
             help="Optional. Defaults to Que_Mapping_Table.xlsx next to app.py. Needs a queue number column "
                  "(e.g. 'Que Number') and a queue name column (e.g. 'Queue Name' or 'Department').")
+        members_upload = st.file_uploader(
+            "Override queue members (.xlsx)", type=["xlsx"],
+            help="Optional. Defaults to Queue_Members.xlsx next to app.py. A QUEUE column (e.g. 'Queue 1 - "
+                 "Reception <801>') and an AGENT column (the person's name). The Summary by agent covers only "
+                 "these direct members.")
     else:
         mapping_upload = st.file_uploader("Override department mapping (.xlsx)", type=["xlsx"],
                                           help="Optional. Defaults to department_mapping.xlsx next to app.py.")
@@ -101,6 +108,17 @@ with st.sidebar:
             queues = list(queue_map["Queue Number"])
         except MappingError as exc:
             st.error(f"Queue mapping problem: {exc}")
+        try:
+            if members_upload:
+                queue_members, members_warnings = load_queue_members(io.BytesIO(members_upload.getvalue()))
+            elif DEFAULT_QUEUE_MEMBERS_PATH.exists():
+                queue_members, members_warnings = load_queue_members(DEFAULT_QUEUE_MEMBERS_PATH)
+            else:
+                members_warnings = ["No queue members file found; the Summary by agent will list every agent the "
+                                    "queues rang, not only direct members."]
+            queue_warnings = queue_warnings + members_warnings
+        except MappingError as exc:
+            st.error(f"Queue members problem: {exc}")
     else:
         try:
             source = io.BytesIO(mapping_upload.getvalue()) if mapping_upload else DEFAULT_MAPPING_PATH
@@ -113,7 +131,7 @@ with st.sidebar:
                 st.rerun()
 
     names, names_warning = None, None
-    if EXT_STATS or EXT_PERF:
+    if EXT_STATS or EXT_PERF or QUEUE:
         st.subheader("Extension names")
         names_upload = st.file_uploader(
             "Use a different names file (CSV or XLSX)", type=["csv", "xlsx"],
@@ -545,7 +563,7 @@ def render_queue_overflow():
             res = process_queue_overflow(
                 payload, queue_map, selected_queues, queue_issues, dayfirst=date_order.startswith("Day"),
                 dedupe=dedupe, period=period, progress=lambda frac, msg: bar.progress(min(frac, 1.0), text=msg),
-                min_ring_s=min_ring_s, office_hours=office_hours,
+                min_ring_s=min_ring_s, office_hours=office_hours, queue_members=queue_members, ext_names=names,
             )
             bar.progress(0.93, text="Building PDF and Excel…")
             title = report_title or QUEUE_TITLE
@@ -633,6 +651,12 @@ def render_queue_overflow():
                    f"{res.min_ring_s} second(s) or less are not counted.")
         st.markdown("**Unique calls by final status** (how the whole call ended)")
         st.dataframe(res.final, use_container_width=True, hide_index=True)
+        st.markdown("**By agent** (direct queue members: queue visits that rang each agent's phone, per queue)")
+        st.dataframe(res.agents, use_container_width=True, hide_index=True,
+                     column_config={"Answer Rate %": st.column_config.NumberColumn("Answer Rate %", format="%.2f%%")})
+        st.caption("Calls Received counts queue visits that rang the agent (once per visit). Answered = the agent "
+                   "answered; Abandoned = the caller hung up and no agent answered; Unanswered = rung but not "
+                   "answered. Agents ring in parallel, so rows do not add up to the queue's Total Calls.")
     with tabs[1]:
         st.dataframe(res.routing, use_container_width=True, hide_index=True)
         st.caption("Counts queue visits (they add up to the Visits column). A manual transfer is never counted as "

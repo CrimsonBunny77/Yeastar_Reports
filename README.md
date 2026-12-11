@@ -16,6 +16,7 @@ yeastar_transfer_report/
 ├── extension_names.xlsx       # Extension -> name (used by Extension call stats)
 ├── make_extension_names.py    # Rebuilds extension_names.xlsx from a Yeastar user export
 ├── Que_Mapping_Table.xlsx     # Queue number -> queue name (Queue overflow report)
+├── Queue_Members.xlsx         # Direct members of each queue: QUEUE, AGENT (Queue overflow Summary by agent)
 ├── CDR_Example/               # CDR exports that can be selected in the Queue overflow report
 ├── tests/test_queue_overflow.py
 └── transfer_report/
@@ -26,6 +27,7 @@ yeastar_transfer_report/
     ├── processor.py           # Combine, map, flag, aggregate, audit
     ├── charts.py              # Plotly charts
     ├── queue_mapping.py       # Queue mapping loader (Queue overflow report)
+    ├── queue_members.py       # Queue members loader and name matching (Summary by agent)
     ├── queue_overflow.py      # Queue visits, routing type, outcomes, exceptions
     ├── queue_report.py        # Queue overflow PDF + Excel
     ├── hours.py               # Office hours, weekends, excluded / short days, SA public holidays
